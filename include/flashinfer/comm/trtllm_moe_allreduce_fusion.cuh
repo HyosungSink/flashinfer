@@ -16,6 +16,7 @@
 #include "../logging.h"
 #include "../utils.cuh"
 #include "../vec_dtypes.cuh"
+#include "trtllm_comm_sync_common.cuh"
 
 namespace flashinfer {
 
@@ -30,6 +31,9 @@ static constexpr int kBytesPerAccess = 16;
 static constexpr int kClearUnitsPerAccess = kBytesPerAccess / 2;
 static constexpr int kOneShotMaxToken = 128;
 static constexpr int kBarrierFlagCount = 256;
+
+using trtllm_comm_detail::ld_acquire_gpu;
+using trtllm_comm_detail::st_release_gpu;
 
 }  // namespace details
 
@@ -716,52 +720,7 @@ struct MoeFinalizeAllReduceFusionParams : public AllReduceFusionParams<T> {
   float routed_scaling_factor = 1.0f;
 };
 
-template <int NRanks>
-struct LamportComm {
-  __device__ __forceinline__ LamportComm(void** workspace, int rank) {
-    counter_ptr = &reinterpret_cast<int*>(workspace[NRanks * 3])[0];
-    flag_ptr = &reinterpret_cast<int*>(workspace[NRanks * 3])[2];
-    // Size of the previous Lamport kernel's write to its sub-buffer, in 16-bit units. Every
-    // Lamport kernel on this workspace reads and writes it whatever its dtype, including the
-    // cake kernels (csrc/cake_trtllm_moe_allreduce_union, csrc/cake_moe_finalize_allreduce_fusion),
-    // which count bf16 / fp16 elements, so the unit is fixed at 2 bytes; readers round it up to
-    // whole 16-byte stores.
-    clear_ptr = &reinterpret_cast<int*>(workspace[NRanks * 3])[4];
-    flag_value = *flag_ptr;
-    int comm_size = reinterpret_cast<int*>(workspace[NRanks * 3])[3];
-    clear_size = *clear_ptr;
-    int data_offset = flag_value % 3;
-    int clear_offset = (flag_value + 2) % 3;
-    for (int r = 0; r < NRanks; ++r) {
-      data_bufs[r] = reinterpret_cast<uint8_t*>(workspace[2 * NRanks + r]) +
-                     static_cast<int64_t>(data_offset) * comm_size;
-    }
-    clear_buf = reinterpret_cast<uint8_t*>(workspace[2 * NRanks + rank]) +
-                static_cast<int64_t>(clear_offset) * comm_size;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-      atomicAdd(counter_ptr, 1);
-    }
-  }
-
-  __device__ __forceinline__ void update(int new_clear_size) {
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-      while (*reinterpret_cast<int volatile*>(counter_ptr) != gridDim.x) {
-      }
-      *flag_ptr = (flag_value + 1) % 3;
-      *clear_ptr = new_clear_size;
-      *counter_ptr = 0;
-    }
-  }
-
-  int* counter_ptr;
-  int* flag_ptr;
-  int* clear_ptr;
-  uint8_t* data_bufs[NRanks];
-  uint8_t* clear_buf;
-  int clear_size;
-  int flag_value;
-};
+using trtllm_comm_detail::LamportComm;
 
 template <typename T, uint32_t VEC_SIZE>
 __device__ __forceinline__ vec_t<T, VEC_SIZE> vec_add(const vec_t<T, VEC_SIZE>& a,
