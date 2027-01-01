@@ -37,9 +37,9 @@ from flashinfer.fused_moe import (
     fill_w_ptr,
 )
 
-# BGMV MoE kernels are validated on SM90 (H100) and SM100/103/107
-# (datacenter Blackwell and Rubin).
-_SUPPORTED_SM = {90, 100, 103, 107}
+# BGMV MoE kernels are validated on SM90 (H100), SM100/103/107
+# (datacenter Blackwell and Rubin), and SM120 (RTX PRO 6000 Blackwell / RTX 5090).
+_SUPPORTED_SM = {90, 100, 103, 107, 120}
 
 
 def _skip_if_unsupported_sm():

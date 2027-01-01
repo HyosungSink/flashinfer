@@ -28,11 +28,12 @@ import torch
 
 
 def reference_moe_bgmv_shrink(
-    x: torch.Tensor,  # [num_tokens, hidden_dim]
+    x: torch.Tensor,  # [num_tokens, hidden_dim] or [num_pairs, hidden_dim]
     lora_a_weights: list,  # list of [max_loras, num_experts, rank, hidden_dim]
     sorted_token_ids: torch.Tensor,  # [num_pairs]
     expert_ids: torch.Tensor,  # [num_pairs]
     lora_indices: torch.Tensor,  # [num_tokens]
+    per_pair_input: bool = False,
 ) -> torch.Tensor:
     """
     Reference shrink: for each (token, expert) pair, compute x @ lora_a^T.
@@ -41,6 +42,7 @@ def reference_moe_bgmv_shrink(
     """
     num_slices = len(lora_a_weights)
     num_pairs = sorted_token_ids.size(0)
+    num_tokens = lora_indices.size(0)
     rank = lora_a_weights[0].size(2)
     device = x.device
     dtype = x.dtype
@@ -49,13 +51,13 @@ def reference_moe_bgmv_shrink(
 
     for pair_idx in range(num_pairs):
         token_idx = sorted_token_ids[pair_idx].item()
-        if token_idx < 0 or token_idx >= x.size(0):
+        if token_idx < 0 or token_idx >= num_tokens:
             continue
         lora_id = lora_indices[token_idx].item()
         if lora_id < 0:
             continue
         expert_id = expert_ids[pair_idx].item()
-        x_tok = x[token_idx]  # [hidden_dim]
+        x_tok = x[pair_idx if per_pair_input else token_idx]  # [hidden_dim]
 
         for s in range(num_slices):
             # lora_a shape: [max_loras, num_experts, rank, hidden_dim]
@@ -223,10 +225,9 @@ def generate_test_data(
 # Tests
 # ============================================================
 
-# BGMV MoE kernels are tested on SM80-SM90 (A100, H100, B200) and the
-# datacenter Blackwell/Rubin parts. Skip on consumer Blackwell GPUs (SM120,
-# e.g. RTX 5090, RTX Pro 6000) where extended shared memory behavior may differ.
-_SUPPORTED_SM = {90, 100, 103, 107}
+# BGMV MoE kernels are validated on Hopper (SM90), datacenter Blackwell/Rubin
+# (SM100/103/107), and SM120 (RTX PRO 6000 Blackwell / RTX 5090).
+_SUPPORTED_SM = {90, 100, 103, 107, 120}
 
 
 def _skip_if_unsupported_sm():
@@ -371,6 +372,252 @@ class TestBgmvMoeShrink:
             msg=f"Multi-slice shrink mismatch: tokens={num_tokens}, "
             f"hidden={hidden_size}, rank={rank}, slices={num_slices}, dtype={dtype}",
         )
+
+    @staticmethod
+    def _assert_shrink_matches_reference(
+        x: torch.Tensor,
+        lora_a_weights: list,
+        sorted_token_ids: torch.Tensor,
+        expert_ids: torch.Tensor,
+        lora_indices: torch.Tensor,
+        num_experts: int,
+        rank: int,
+        dtype: torch.dtype,
+        *,
+        per_pair_input: bool,
+        atol: float = 1e-2,
+        rtol: float = 1e-2,
+        require_nonzero: bool = True,
+    ) -> None:
+        from flashinfer.fused_moe.bgmv_moe import bgmv_moe_shrink, fill_w_ptr
+
+        num_slices = len(lora_a_weights)
+        num_pairs = sorted_token_ids.size(0)
+        ref_out = reference_moe_bgmv_shrink(
+            x,
+            lora_a_weights,
+            sorted_token_ids,
+            expert_ids,
+            lora_indices,
+            per_pair_input=per_pair_input,
+        )
+        if require_nonzero:
+            assert ref_out.abs().max().item() > 0.0
+
+        w_ptr = torch.zeros(num_slices, num_experts, dtype=torch.int64, device="cuda")
+        lora_stride = 0
+        for s_idx in range(num_slices):
+            lora_stride = fill_w_ptr(w_ptr, lora_a_weights[s_idx], num_experts, s_idx)
+
+        cuda_out = torch.zeros(num_slices, num_pairs, rank, dtype=dtype, device="cuda")
+        bgmv_moe_shrink(
+            cuda_out,
+            x,
+            w_ptr,
+            sorted_token_ids,
+            expert_ids,
+            lora_indices,
+            lora_stride,
+            per_pair_input=per_pair_input,
+        )
+
+        torch.testing.assert_close(
+            cuda_out.float(),
+            ref_out.float(),
+            atol=atol,
+            rtol=rtol,
+        )
+
+    @pytest.mark.parametrize("num_tokens", [1, 4, 16])
+    @pytest.mark.parametrize("hidden_size", [384, 1344, 2048])
+    @pytest.mark.parametrize("rank", [16, 32])
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_shrink_per_pair_input_decode(self, num_tokens, hidden_size, rank, dtype):
+        """Regression test for per_pair_input=True in decode regime (num_pairs <= 32).
+
+        Covers feat_in % 256 == 0 (2048 -> 221,696B decode smem),
+        feat_in % 128 == 0 (384 -> 111,104B decode smem), and
+        feat_in % 64 == 0 (1344 -> 55,808B decode smem), ensuring GPUs with
+        smaller opt-in shared memory limits (e.g. SM120 at 101,376B) fall back
+        cleanly instead of failing kernel launch.
+        """
+        torch.manual_seed(42)
+        top_k, num_experts, num_loras, num_slices = 2, 8, 4, 1
+        data = generate_test_data(
+            num_tokens,
+            hidden_size,
+            rank,
+            num_experts,
+            top_k,
+            num_loras,
+            num_slices,
+            dtype,
+        )
+        # Deterministically assign active LoRA IDs across non-zero row offsets.
+        data["lora_indices"] = (
+            torch.arange(num_tokens, device="cuda", dtype=torch.int64) % num_loras
+        )
+        x_per_pair = (
+            torch.randn(data["num_pairs"], hidden_size, dtype=dtype, device="cuda")
+            * 0.1
+        )
+        self._assert_shrink_matches_reference(
+            x_per_pair,
+            data["lora_a_weights"],
+            data["sorted_token_ids"],
+            data["expert_ids"],
+            data["lora_indices"],
+            num_experts,
+            rank,
+            dtype,
+            per_pair_input=True,
+        )
+
+    @pytest.mark.parametrize("num_pairs", [1, 33])
+    @pytest.mark.parametrize("hidden_size", [8192, 16384])
+    @pytest.mark.parametrize("rank", [8, 64])
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_shrink_per_pair_input_large_pow2_hidden(
+        self, num_pairs, hidden_size, rank, dtype
+    ):
+        """Regression test for power-of-2 feat_in >= 8192 with per_pair_input=True.
+
+        Exercises both decode (num_pairs=1) and prefill (num_pairs=33) across
+        16-bit dtypes and rank={8, 64}, guarding against ptxas 64-bit pointer
+        truncation on large power-of-2 row strides (feat_in * sizeof(T) >= 2^14).
+        """
+        torch.manual_seed(43)
+        top_k, num_experts, num_loras, num_slices = 1, 8, 4, 1
+        data = generate_test_data(
+            num_pairs,
+            hidden_size,
+            rank,
+            num_experts,
+            top_k,
+            num_loras,
+            num_slices,
+            dtype,
+        )
+        # Deterministic active adapter (non-zero when num_pairs > 1, valid ID=1 for single pair).
+        data["lora_indices"] = (
+            torch.arange(num_pairs, device="cuda", dtype=torch.int64) + 1
+        ) % num_loras
+        x_per_pair = (
+            torch.randn(num_pairs, hidden_size, dtype=dtype, device="cuda") * 0.1
+        )
+        self._assert_shrink_matches_reference(
+            x_per_pair,
+            data["lora_a_weights"],
+            data["sorted_token_ids"],
+            data["expert_ids"],
+            data["lora_indices"],
+            num_experts,
+            rank,
+            dtype,
+            per_pair_input=True,
+            atol=2e-2,
+            rtol=2e-2,
+        )
+
+    @pytest.mark.parametrize("hidden_size", [8192, 16384])
+    @pytest.mark.parametrize("per_pair_input", [False, True])
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_shrink_large_pow2_topk_sliced_prefill(
+        self, hidden_size, per_pair_input, dtype
+    ):
+        """Large power-of-2 widths with top_k > 1 across pre-fill sliced paths."""
+        torch.manual_seed(44)
+        num_tokens, top_k, rank, num_experts, num_loras, num_slices = 20, 2, 16, 8, 4, 1
+        data = generate_test_data(
+            num_tokens,
+            hidden_size,
+            rank,
+            num_experts,
+            top_k,
+            num_loras,
+            num_slices,
+            dtype,
+        )
+        data["lora_indices"] = (
+            torch.arange(num_tokens, device="cuda", dtype=torch.int64) % num_loras
+        )
+        x = (
+            torch.randn(data["num_pairs"], hidden_size, dtype=dtype, device="cuda")
+            * 0.1
+            if per_pair_input
+            else data["x"]
+        )
+        self._assert_shrink_matches_reference(
+            x,
+            data["lora_a_weights"],
+            data["sorted_token_ids"],
+            data["expert_ids"],
+            data["lora_indices"],
+            num_experts,
+            rank,
+            dtype,
+            per_pair_input=per_pair_input,
+            atol=2e-2,
+            rtol=2e-2,
+        )
+
+    @pytest.mark.parametrize("hidden_size", [384, 8192])
+    def test_shrink_per_pair_input_invalid_and_inactive_indices(self, hidden_size):
+        """Negative/out-of-range sorted_token_ids and lora_indices=-1 must be zero."""
+        from flashinfer.fused_moe.bgmv_moe import bgmv_moe_shrink, fill_w_ptr
+
+        torch.manual_seed(45)
+        num_tokens, rank, num_experts, num_loras = 4, 16, 8, 4
+        dtype = torch.bfloat16
+        lora_a = [
+            torch.randn(
+                num_loras, num_experts, rank, hidden_size, dtype=dtype, device="cuda"
+            )
+            * 0.02
+        ]
+        # Pairs 0,1,4 are skipped (token -1, OOB token 4, and token 0 with lora_id=-1);
+        # pairs 2,3,5,6,7 are active at non-zero row offsets.
+        sorted_token_ids = torch.tensor(
+            [-1, num_tokens, 1, 2, 0, 3, 2, 1], device="cuda", dtype=torch.int64
+        )
+        num_pairs = sorted_token_ids.size(0)
+        expert_ids = torch.tensor(
+            [0, 1, 2, 3, 4, 5, 6, 7], device="cuda", dtype=torch.int64
+        )
+        lora_indices = torch.tensor([-1, 0, 2, 3], device="cuda", dtype=torch.int64)
+        x_per_pair = (
+            torch.randn(num_pairs, hidden_size, dtype=dtype, device="cuda") * 0.1
+        )
+
+        ref_out = reference_moe_bgmv_shrink(
+            x_per_pair,
+            lora_a,
+            sorted_token_ids,
+            expert_ids,
+            lora_indices,
+            per_pair_input=True,
+        )
+        w_ptr = torch.zeros(1, num_experts, dtype=torch.int64, device="cuda")
+        stride = fill_w_ptr(w_ptr, lora_a[0], num_experts, 0)
+        cuda_out = torch.zeros(1, num_pairs, rank, dtype=dtype, device="cuda")
+        bgmv_moe_shrink(
+            cuda_out,
+            x_per_pair,
+            w_ptr,
+            sorted_token_ids,
+            expert_ids,
+            lora_indices,
+            stride,
+            per_pair_input=True,
+        )
+
+        torch.testing.assert_close(
+            cuda_out.float(), ref_out.float(), atol=2e-2, rtol=2e-2
+        )
+        for skipped_idx in (0, 1, 4):
+            assert torch.all(cuda_out[0, skipped_idx] == 0)
+        for active_idx in (2, 3, 5, 6, 7):
+            assert cuda_out[0, active_idx].abs().max().item() > 0.0
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
@@ -759,3 +1006,97 @@ class TestBgmvMoeStreams:
         graph.replay()
         torch.cuda.synchronize()
         torch.testing.assert_close(y_accum, eager, atol=1e-3, rtol=1e-2)
+
+    @pytest.mark.parametrize("hidden_size", [384, 1344, 2048])
+    def test_graph_capture_per_pair_input_decode(self, hidden_size):
+        """CUDA Graph capture and in-place-updated replay for per_pair_input=True decode.
+
+        Includes hidden_size=1344 (55,808B opt-in cudaFuncSetAttribute) alongside
+        fallback widths (384, 2048) on SM120.
+        """
+        from flashinfer.fused_moe.bgmv_moe import bgmv_moe_shrink, fill_w_ptr
+
+        torch.manual_seed(46)
+        num_tokens, rank, num_experts, top_k, num_loras = 4, 16, 8, 2, 4
+        dtype = torch.bfloat16
+        data = generate_test_data(
+            num_tokens, hidden_size, rank, num_experts, top_k, num_loras, 1, dtype
+        )
+        data["lora_indices"] = (
+            torch.arange(num_tokens, device="cuda", dtype=torch.int64) % num_loras
+        )
+        num_pairs = data["num_pairs"]
+        x_per_pair = (
+            torch.randn(num_pairs, hidden_size, dtype=dtype, device="cuda") * 0.1
+        )
+        w_ptr_a = torch.zeros(1, num_experts, dtype=torch.int64, device="cuda")
+        stride_a = fill_w_ptr(w_ptr_a, data["lora_a_weights"][0], num_experts, 0)
+        eager_out = torch.zeros(1, num_pairs, rank, dtype=dtype, device="cuda")
+        bgmv_moe_shrink(
+            eager_out,
+            x_per_pair,
+            w_ptr_a,
+            data["sorted_token_ids"],
+            data["expert_ids"],
+            data["lora_indices"],
+            stride_a,
+            per_pair_input=True,
+        )
+        torch.cuda.synchronize()
+        assert eager_out.abs().max().item() > 0.0
+
+        graph_out = torch.empty(1, num_pairs, rank, dtype=dtype, device="cuda")
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(side):
+            graph_out.zero_()
+            bgmv_moe_shrink(
+                graph_out,
+                x_per_pair,
+                w_ptr_a,
+                data["sorted_token_ids"],
+                data["expert_ids"],
+                data["lora_indices"],
+                stride_a,
+                per_pair_input=True,
+            )
+            side.synchronize()
+            with torch.cuda.graph(graph, stream=side):
+                graph_out.zero_()
+                bgmv_moe_shrink(
+                    graph_out,
+                    x_per_pair,
+                    w_ptr_a,
+                    data["sorted_token_ids"],
+                    data["expert_ids"],
+                    data["lora_indices"],
+                    stride_a,
+                    per_pair_input=True,
+                )
+        graph_out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            graph_out.float(), eager_out.float(), atol=1e-2, rtol=1e-2
+        )
+
+        # Update input tensor in place and replay to verify graph reads updated storage.
+        x_per_pair.copy_(
+            torch.randn(num_pairs, hidden_size, dtype=dtype, device="cuda") * 0.1
+        )
+        ref_updated = reference_moe_bgmv_shrink(
+            x_per_pair,
+            data["lora_a_weights"],
+            data["sorted_token_ids"],
+            data["expert_ids"],
+            data["lora_indices"],
+            per_pair_input=True,
+        )
+        graph_out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            graph_out.float(), ref_updated.float(), atol=1e-2, rtol=1e-2
+        )
+        assert not torch.allclose(graph_out.float(), eager_out.float())

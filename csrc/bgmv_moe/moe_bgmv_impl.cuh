@@ -58,7 +58,10 @@ __global__ void moe_bgmv_shrink_sliced_kernel(
   constexpr size_t num_tiles = (feat_in + tile_size - 1) / tile_size;
 
   // Per-pair metadata
-  const in_T* X_tok[PAIRS_PER_BLOCK];
+  // Store element offset (in_row * feat_in) rather than precomputing X + in_row * feat_in:
+  // on SM120 (CUDA 13.0 ptxas), adding a uniform power-of-2 byte stride >= 2^14 directly to
+  // the constant-bank pointer X can be mis-lowered to ULEA without ULEA.HI.X.
+  size_t X_off[PAIRS_PER_BLOCK];
   const W_T* W_base[PAIRS_PER_BLOCK];
   bool pair_valid[PAIRS_PER_BLOCK];
 
@@ -73,14 +76,14 @@ __global__ void moe_bgmv_shrink_sliced_kernel(
         if (lid >= 0) {
           // PER_PAIR_INPUT: input row = pair (FC2 activation) vs token (FC1).
           const int64_t in_row = PER_PAIR_INPUT ? static_cast<int64_t>(pair_idx) : token_idx;
-          X_tok[pp] = X + in_row * feat_in;
+          X_off[pp] = static_cast<size_t>(in_row) * feat_in;
           W_base[pp] = w_ptr[slice_id * num_experts + eid] + lid * lora_stride + j0 * feat_in;
           pair_valid[pp] = true;
           continue;
         }
       }
     }
-    X_tok[pp] = nullptr;
+    X_off[pp] = 0;
     W_base[pp] = nullptr;
     pair_valid[pp] = false;
   }
@@ -122,8 +125,8 @@ __global__ void moe_bgmv_shrink_sliced_kernel(
     for (int pp = 0; pp < PAIRS_PER_BLOCK; ++pp) {
       if (pair_valid[pp] && tb + toff < feat_in) {
         cuda::memcpy_async(X_shared + (s * PAIRS_PER_BLOCK + pp) * tile_size + toff,
-                           X_tok[pp] + tb + toff, cuda::aligned_size_t<X_copy_size>(X_copy_size),
-                           pipe);
+                           X + (X_off[pp] + tb + toff),
+                           cuda::aligned_size_t<X_copy_size>(X_copy_size), pipe);
 #pragma unroll
         for (int r = 0; r < RANK_TILE; ++r)
           if (j0 + r < feat_out)
@@ -182,8 +185,8 @@ __global__ void moe_bgmv_shrink_sliced_kernel(
     for (int pp = 0; pp < PAIRS_PER_BLOCK; ++pp) {
       if (pair_valid[pp] && tb + toff < feat_in) {
         cuda::memcpy_async(X_shared + (ls * PAIRS_PER_BLOCK + pp) * tile_size + toff,
-                           X_tok[pp] + tb + toff, cuda::aligned_size_t<X_copy_size>(X_copy_size),
-                           pipe);
+                           X + (X_off[pp] + tb + toff),
+                           cuda::aligned_size_t<X_copy_size>(X_copy_size), pipe);
 #pragma unroll
         for (int r = 0; r < RANK_TILE; ++r)
           if (j0 + r < feat_out)
@@ -393,11 +396,12 @@ void moe_bgmv_shrink_sliced(out_T* __restrict__ Y, const in_T* __restrict__ X,
   constexpr int gy = (feat_out + RT - 1) / RT;
   constexpr size_t fvs = MoeShrinkKernelConfig::vec_size;
 
-  // Runtime: detect sm_80+ for extended shared memory
-  int dev;
-  cudaGetDevice(&dev);
+  // Runtime: query compute capability; propagate any CUDA error before launching.
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) return;
   int sm_major = 0;
-  cudaDeviceGetAttribute(&sm_major, cudaDevAttrComputeCapabilityMajor, dev);
+  if (cudaDeviceGetAttribute(&sm_major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess)
+    return;
   const bool extended = (sm_major >= 9);
   const bool decode = (num_pairs <= MoeShrinkKernelConfig::decode_threshold);
 
@@ -420,35 +424,61 @@ void moe_bgmv_shrink_sliced(out_T* __restrict__ Y, const in_T* __restrict__ X,
     }
   }
 
-  const int ppb = (extended && decode) ? MoeShrinkKernelConfig::pairs_per_block_decode
-                                       : MoeShrinkKernelConfig::pairs_per_block_prefill;
-  const int nstg = (extended && decode) ? MoeShrinkKernelConfig::num_stages_extended
-                                        : MoeShrinkKernelConfig::num_stages_default;
+  // Only sliced decode considers the extended 3-stage configuration requiring opt-in smem.
+  int max_smem_optin = 0;
+  if (extended && decode) {
+    if (cudaDeviceGetAttribute(&max_smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) !=
+        cudaSuccess)
+      return;
+  }
 
-#define LAUNCH(PPB, NSTG, VS)                                                                  \
-  do {                                                                                         \
-    constexpr size_t ts = cfg_tx * cfg_ty * (VS);                                              \
-    constexpr size_t shmem = (NSTG) * (PPB) * ts * sizeof(in_T) +                              \
-                             (NSTG) * (PPB) * RT * ts * sizeof(W_T) +                          \
-                             (PPB) * RT * cfg_ty * sizeof(float);                              \
-    auto kfn = &moe_bgmv_shrink_sliced_kernel<feat_in, feat_out, RT, (PPB), (NSTG), (VS),      \
-                                              (VS) * sizeof(in_T), (VS) * sizeof(W_T), cfg_tx, \
-                                              cfg_ty, in_T, out_T, W_T, PER_PAIR_INPUT>;       \
-    if constexpr (shmem > 48 * 1024)                                                           \
-      cudaFuncSetAttribute(kfn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shmem);      \
-    dim3 g((int)((num_pairs + (PPB) - 1) / (PPB)), gy, num_slices);                            \
-    kfn<<<g, dim3(cfg_tx, cfg_ty), shmem, stream>>>(Y, X, w_ptr, sorted_token_ids, expert_ids, \
-                                                    lora_indices, num_pairs, num_experts,      \
-                                                    num_tokens, lora_stride, scale);           \
+#define SHMEM_BYTES(PPB, NSTG, VS)                                \
+  ((NSTG) * (PPB) * (cfg_tx * cfg_ty * (VS)) * sizeof(in_T) +     \
+   (NSTG) * (PPB) * RT * (cfg_tx * cfg_ty * (VS)) * sizeof(W_T) + \
+   (PPB) * RT * cfg_ty * sizeof(float))
+
+#define LAUNCH_KERNEL(PPB, SHMEM, KFN)                                                             \
+  do {                                                                                             \
+    dim3 g((int)((num_pairs + (PPB) - 1) / (PPB)), gy, num_slices);                                \
+    (KFN)<<<g, dim3(cfg_tx, cfg_ty), (SHMEM), stream>>>(Y, X, w_ptr, sorted_token_ids, expert_ids, \
+                                                        lora_indices, num_pairs, num_experts,      \
+                                                        num_tokens, lora_stride, scale);           \
   } while (0)
 
-#define DISPATCH(VS)             \
-  do {                           \
-    if (ppb == 4 && nstg == 3) { \
-      LAUNCH(4, 3, VS);          \
-    } else {                     \
-      LAUNCH(1, 2, VS);          \
-    }                            \
+#define DISPATCH(VS)                                                                               \
+  do {                                                                                             \
+    constexpr int ppb_dec = MoeShrinkKernelConfig::pairs_per_block_decode;                         \
+    constexpr int nstg_dec = MoeShrinkKernelConfig::num_stages_extended;                           \
+    constexpr int ppb_def = MoeShrinkKernelConfig::pairs_per_block_prefill;                        \
+    constexpr int nstg_def = MoeShrinkKernelConfig::num_stages_default;                            \
+    constexpr size_t shmem_dec = SHMEM_BYTES(ppb_dec, nstg_dec, (VS));                             \
+    if (extended && decode && shmem_dec <= static_cast<size_t>(max_smem_optin)) {                  \
+      auto kfn_dec =                                                                               \
+          &moe_bgmv_shrink_sliced_kernel<feat_in, feat_out, RT, ppb_dec, nstg_dec, (VS),           \
+                                         (VS) * sizeof(in_T), (VS) * sizeof(W_T), cfg_tx, cfg_ty,  \
+                                         in_T, out_T, W_T, PER_PAIR_INPUT>;                        \
+      bool use_dec = true;                                                                         \
+      if constexpr (shmem_dec > 48 * 1024) {                                                       \
+        const cudaError_t attr_err = cudaFuncSetAttribute(                                         \
+            kfn_dec, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shmem_dec);                 \
+        if (attr_err == cudaErrorInvalidValue) {                                                   \
+          cudaGetLastError();                                                                      \
+          use_dec = false;                                                                         \
+        } else if (attr_err != cudaSuccess) {                                                      \
+          return;                                                                                  \
+        }                                                                                          \
+      }                                                                                            \
+      if (use_dec) {                                                                               \
+        LAUNCH_KERNEL(ppb_dec, shmem_dec, kfn_dec);                                                \
+        break;                                                                                     \
+      }                                                                                            \
+    }                                                                                              \
+    constexpr size_t shmem_def = SHMEM_BYTES(ppb_def, nstg_def, (VS));                             \
+    static_assert(shmem_def <= 48 * 1024, "Fallback sliced shrink config must fit within 48 KB");  \
+    auto kfn_def = &moe_bgmv_shrink_sliced_kernel<feat_in, feat_out, RT, ppb_def, nstg_def, (VS),  \
+                                                  (VS) * sizeof(in_T), (VS) * sizeof(W_T), cfg_tx, \
+                                                  cfg_ty, in_T, out_T, W_T, PER_PAIR_INPUT>;       \
+    LAUNCH_KERNEL(ppb_def, shmem_def, kfn_def);                                                    \
   } while (0)
 
   if constexpr (feat_in % (fvs * cfg_tx) == 0) {
@@ -462,7 +492,8 @@ void moe_bgmv_shrink_sliced(out_T* __restrict__ Y, const in_T* __restrict__ X,
   }
 
 #undef DISPATCH
-#undef LAUNCH
+#undef LAUNCH_KERNEL
+#undef SHMEM_BYTES
 }
 
 // ============================================================
