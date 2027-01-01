@@ -40,7 +40,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <type_traits>
+
+#include "flashinfer/comm/pcie_ipc_common.cuh"
 
 namespace flashinfer {
 namespace comm {
@@ -2157,23 +2160,60 @@ struct WorkspaceLayout {
   size_t total_bytes;
 };
 
-inline WorkspaceLayout compute_workspace_layout(int world_size, int64_t max_numel, int elem_size,
-                                                int max_blocks) {
-  const size_t epoch_slots = static_cast<size_t>(max_blocks);
-  const size_t barrier_slots = static_cast<size_t>(kSignalPhases) *
-                               static_cast<size_t>(max_blocks) * static_cast<size_t>(world_size);
-  const size_t flag_slots = static_cast<size_t>(max_blocks);
+inline bool try_compute_workspace_layout(int world_size, int64_t max_numel, int elem_size,
+                                         int max_blocks, WorkspaceLayout* result) {
+  if (result == nullptr || (world_size != 2 && world_size != 4 && world_size != 8) ||
+      max_numel <= 0 || !common::valid_element_size(elem_size) || max_blocks <= 0 ||
+      static_cast<uint64_t>(max_numel) >
+          static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+    return false;
+  }
+
+  // Device kernels index 16-byte packs with signed 32-bit int offsets up to
+  // 2 epochs * world_size * rank_stride_packs.
+  const size_t pack_elems = common::kPackBytes / static_cast<size_t>(elem_size);
+  const uint64_t max_packs = static_cast<uint64_t>(max_numel) / static_cast<uint64_t>(pack_elems);
+  const uint64_t max_int_packs = static_cast<uint64_t>(std::numeric_limits<int>::max()) /
+                                 (2ULL * static_cast<uint64_t>(world_size));
+  if (max_packs > max_int_packs) {
+    return false;
+  }
+
+  const size_t world_size_u = static_cast<size_t>(world_size);
+  const size_t max_blocks_u = static_cast<size_t>(max_blocks);
+  size_t barrier_slots = 0;
+  size_t signal_slots = 0;
+  size_t unaligned_signal_bytes = 0;
   // {epoch, arrival} per scratch region, in ScratchRegion order. Appended at
   // the tail so phase_offset() and flag_offset(), both anchored at the front,
   // are unchanged. See scratch_state_offset().
   const size_t scratch_state_slots = 2 * static_cast<size_t>(kScratchRegionCount);
-  const size_t signal_slots = epoch_slots + barrier_slots + flag_slots + scratch_state_slots;
-  auto align128 = [](size_t n) { return (n + 127u) & ~static_cast<size_t>(127u); };
   WorkspaceLayout layout{};
-  layout.signal_bytes = align128(sizeof(int32_t) * signal_slots);
-  layout.max_payload_bytes =
-      align128(static_cast<size_t>(max_numel) * static_cast<size_t>(elem_size));
-  layout.scratch_bytes = align128(2 * static_cast<size_t>(world_size) * layout.max_payload_bytes);
+  if (!common::checked_mul_size(static_cast<size_t>(kSignalPhases), max_blocks_u, &barrier_slots) ||
+      !common::checked_mul_size(barrier_slots, world_size_u, &barrier_slots) ||
+      !common::checked_add_size(max_blocks_u, barrier_slots, &signal_slots) ||
+      !common::checked_add_size(signal_slots, max_blocks_u, &signal_slots) ||
+      !common::checked_add_size(signal_slots, scratch_state_slots, &signal_slots) ||
+      signal_slots > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+      !common::checked_mul_size(sizeof(int32_t), signal_slots, &unaligned_signal_bytes) ||
+      !common::checked_align_up_size(unaligned_signal_bytes, common::kSignalAlignment,
+                                     &layout.signal_bytes)) {
+    return false;
+  }
+
+  size_t payload_bytes = 0;
+  size_t raw_scratch_bytes = 0;
+  size_t two_scratch_bytes = 0;
+  if (!common::checked_mul_size(static_cast<size_t>(max_numel), static_cast<size_t>(elem_size),
+                                &payload_bytes) ||
+      !common::checked_align_up_size(payload_bytes, common::kSignalAlignment,
+                                     &layout.max_payload_bytes) ||
+      !common::checked_mul_size(2 * world_size_u, layout.max_payload_bytes, &raw_scratch_bytes) ||
+      !common::checked_align_up_size(raw_scratch_bytes, common::kSignalAlignment,
+                                     &layout.scratch_bytes) ||
+      !common::checked_mul_size(2, layout.scratch_bytes, &two_scratch_bytes)) {
+    return false;
+  }
 
   // One landing buffer per ring step, sized by the shard that step carries.
   // The flat ring runs 2*(N-1) steps of max_payload/N; at world_size 8 the
@@ -2182,19 +2222,45 @@ inline WorkspaceLayout compute_workspace_layout(int world_size, int64_t max_nume
   // payload, against the 2*2*N*payload the SM regions above take; take the
   // larger so either schedule fits and neither needs its own allocation.
   const size_t ce_slots = static_cast<size_t>(ce_flag_slots(world_size));
-  layout.ce_flag_bytes = align128(ce_slots * static_cast<size_t>(kCeFlagStride));
-  // Send and wait counters, rank-local. In the slab rather than in a torch
-  // tensor so pcie_ipc_init's memset initialises them and teardown needs no
-  // extra step.
-  layout.ce_counter_bytes = align128(2 * ce_slots * sizeof(int32_t));
-  const size_t flat_total = static_cast<size_t>(2 * (world_size - 1)) *
-                            align128(layout.max_payload_bytes / static_cast<size_t>(world_size));
-  const size_t island_total =
-      world_size == 8 ? static_cast<size_t>(7) * align128(layout.max_payload_bytes / 4) : 0;
+  size_t flat_slot = 0;
+  size_t flat_total = 0;
+  size_t island_slot = 0;
+  size_t island_total = 0;
+  if (!common::checked_align_up_size(ce_slots * static_cast<size_t>(kCeFlagStride),
+                                     common::kSignalAlignment, &layout.ce_flag_bytes) ||
+      !common::checked_align_up_size(2 * ce_slots * sizeof(int32_t), common::kSignalAlignment,
+                                     &layout.ce_counter_bytes) ||
+      !common::checked_align_up_size(layout.max_payload_bytes / world_size_u,
+                                     common::kSignalAlignment, &flat_slot) ||
+      !common::checked_mul_size(static_cast<size_t>(2 * (world_size - 1)), flat_slot,
+                                &flat_total)) {
+    return false;
+  }
+  if (world_size == 8) {
+    if (!common::checked_align_up_size(layout.max_payload_bytes / 4, common::kSignalAlignment,
+                                       &island_slot) ||
+        !common::checked_mul_size(static_cast<size_t>(7), island_slot, &island_total)) {
+      return false;
+    }
+  }
   layout.ce_scratch_bytes = flat_total > island_total ? flat_total : island_total;
 
-  layout.total_bytes = layout.signal_bytes + 2 * layout.scratch_bytes + layout.ce_flag_bytes +
-                       layout.ce_counter_bytes + layout.ce_scratch_bytes;
+  if (!common::checked_add_size(layout.signal_bytes, two_scratch_bytes, &layout.total_bytes) ||
+      !common::checked_add_size(layout.total_bytes, layout.ce_flag_bytes, &layout.total_bytes) ||
+      !common::checked_add_size(layout.total_bytes, layout.ce_counter_bytes, &layout.total_bytes) ||
+      !common::checked_add_size(layout.total_bytes, layout.ce_scratch_bytes, &layout.total_bytes) ||
+      layout.total_bytes > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+    return false;
+  }
+
+  *result = layout;
+  return true;
+}
+
+inline WorkspaceLayout compute_workspace_layout(int world_size, int64_t max_numel, int elem_size,
+                                                int max_blocks) {
+  WorkspaceLayout layout{};
+  (void)try_compute_workspace_layout(world_size, max_numel, elem_size, max_blocks, &layout);
   return layout;
 }
 
@@ -2284,7 +2350,7 @@ inline cudaError_t launch(Kernel kernel, dim3 grid, dim3 block, cudaStream_t str
 // Preconditions the caller must have validated: world_size in {2,4,8}; the
 // (world_size, variant) pair appears above; 0 < blocks <= max_blocks;
 // 0 < threads <= 1024; numel and max_numel both divisible by the 16-byte pack
-// width; numel * elem_size <= max_payload_bytes; and blocks % 4 == 0 for
+// width; numel <= max_numel; and blocks % 4 == 0 for
 // (8, kStaged), since that kernel derives its chunk from blockIdx.x & 3.
 template <typename T>
 cudaError_t all_reduce(const T* input, T* output, int64_t numel, const PeerViews& views, int rank,

@@ -16,6 +16,7 @@
 #include <tvm/ffi/container/array.h>
 
 #include <cstdint>
+#include <limits>
 
 #include "flashinfer/comm/pcie_ipc_all_reduce.cuh"
 #include "flashinfer/comm/pcie_ipc_ce_ring.cuh"
@@ -136,12 +137,19 @@ int64_t pcie_ipc_workspace_size(int64_t world_size, int64_t max_numel, int64_t e
   TVM_FFI_ICHECK_GT(max_numel, 0) << "max_numel must be positive";
   TVM_FFI_ICHECK_EQ(elem_size, 2)
       << "only 2-byte dtypes (bfloat16, float16) are supported, got elem_size " << elem_size;
-  TVM_FFI_ICHECK_GT(max_blocks, 0) << "max_blocks must be positive";
-  const fi::WorkspaceLayout layout =
-      fi::compute_workspace_layout(static_cast<int>(world_size), max_numel,
-                                   static_cast<int>(elem_size), static_cast<int>(max_blocks));
-  return static_cast<int64_t>(layout.total_bytes +
-                              memop_workspace_bytes(static_cast<int>(world_size), layout));
+  TVM_FFI_ICHECK(max_blocks > 0 && max_blocks <= std::numeric_limits<int>::max())
+      << "max_blocks must be in (0, " << std::numeric_limits<int>::max() << "], got " << max_blocks;
+  fi::WorkspaceLayout layout{};
+  TVM_FFI_ICHECK(fi::try_compute_workspace_layout(static_cast<int>(world_size), max_numel,
+                                                  static_cast<int>(elem_size),
+                                                  static_cast<int>(max_blocks), &layout))
+      << "workspace layout overflows size_t, int64, or kernel pack limits";
+  const size_t memop_bytes = memop_workspace_bytes(static_cast<int>(world_size), layout);
+  size_t total_bytes = 0;
+  TVM_FFI_ICHECK(fi::common::checked_add_size(layout.total_bytes, memop_bytes, &total_bytes) &&
+                 total_bytes <= static_cast<size_t>(std::numeric_limits<int64_t>::max()))
+      << "workspace size overflows int64";
+  return static_cast<int64_t>(total_bytes);
 }
 
 /*!
@@ -160,9 +168,11 @@ fptr_t pcie_ipc_init(Array<fptr_t> ipc_ptrs, int64_t rank, int64_t max_numel, in
   TVM_FFI_ICHECK(world_size == 2 || world_size == 4 || world_size == 8)
       << "pcie ipc all-reduce supports world_size 2, 4 or 8, got " << world_size;
   TVM_FFI_ICHECK(rank >= 0 && rank < world_size) << "rank " << rank << " out of range";
+  TVM_FFI_ICHECK_GT(max_numel, 0) << "max_numel must be positive";
   TVM_FFI_ICHECK_EQ(elem_size, 2)
       << "only 2-byte dtypes (bfloat16, float16) are supported, got elem_size " << elem_size;
-  TVM_FFI_ICHECK_GT(max_blocks, 0) << "max_blocks must be positive";
+  TVM_FFI_ICHECK(max_blocks > 0 && max_blocks <= std::numeric_limits<int>::max())
+      << "max_blocks must be in (0, " << std::numeric_limits<int>::max() << "], got " << max_blocks;
 
   int64_t ptrs[fi::kMaxWorldSize];
   for (int i = 0; i < world_size; ++i) {
@@ -170,15 +180,23 @@ fptr_t pcie_ipc_init(Array<fptr_t> ipc_ptrs, int64_t rank, int64_t max_numel, in
     ptrs[i] = ipc_ptrs[i];
   }
 
+  fi::WorkspaceLayout layout{};
+  TVM_FFI_ICHECK(fi::try_compute_workspace_layout(
+      world_size, max_numel, static_cast<int>(elem_size), static_cast<int>(max_blocks), &layout))
+      << "workspace layout overflows size_t, int64, or kernel pack limits";
+  const size_t memop_bytes = memop_workspace_bytes(world_size, layout);
+  size_t total_bytes = 0;
+  TVM_FFI_ICHECK(fi::common::checked_add_size(layout.total_bytes, memop_bytes, &total_bytes) &&
+                 total_bytes <= static_cast<size_t>(std::numeric_limits<int64_t>::max()))
+      << "workspace size overflows int64";
+
   // The parentheses are load-bearing: value-initialisation zeroes the POD
   // members, which is the only reason the ce_resources_destroy on a failed
   // ce_resources_create below is safe (cudaEventDestroy of a null handle is an
   // ignored error, not UB). Dropping them turns a failing path into a crash.
   auto* handle = new PcieIpcHandle();
-  handle->layout = fi::compute_workspace_layout(world_size, max_numel, static_cast<int>(elem_size),
-                                                static_cast<int>(max_blocks));
+  handle->layout = layout;
   handle->views = fi::make_peer_views(ptrs, world_size, static_cast<int>(rank), handle->layout);
-  const size_t memop_bytes = memop_workspace_bytes(world_size, handle->layout);
   if (memop_bytes != 0) {
     const size_t piped_flags = handle->layout.total_bytes + fi::ce_binary_flag_bytes(world_size);
     const size_t piped_scratch = piped_flags + fi::ce_piped_flag_bytes(world_size);
@@ -290,8 +308,7 @@ void pcie_ipc_all_reduce(fptr_t handle, TensorView inp, TensorView out, int64_t 
   const int64_t elem_size = get_element_size(inp);
   TVM_FFI_ICHECK_EQ(elem_size, h->elem_size)
       << "dtype element size " << elem_size << " does not match the workspace's " << h->elem_size;
-  TVM_FFI_ICHECK_LE(static_cast<size_t>(numel * elem_size), h->layout.max_payload_bytes)
-      << "payload exceeds the workspace capacity";
+  TVM_FFI_ICHECK_LE(numel, h->max_numel) << "payload exceeds the workspace capacity";
 
   const int64_t pack_elems = 16 / elem_size;
   TVM_FFI_ICHECK_EQ(numel % pack_elems, 0)

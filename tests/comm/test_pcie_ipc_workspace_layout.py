@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from flashinfer.comm.pcie_ipc_ar import get_pcie_ipc_comm_module
+from flashinfer.comm.pcie_ipc_policy import IpcVariant
 
 
 def _align128(n: int) -> int:
@@ -139,3 +140,85 @@ def test_the_copy_engine_region_stays_proportional_to_the_payload(
     # KiB, and a layout that made them scale with the payload would be wrong in
     # a way the ratio check above cannot see.
     assert ce_flag_bytes + ce_counter_bytes + binary_flag_bytes < 64 * 1024
+
+
+@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("max_numel,bad_numel", [(8, 16), (8, 64), (72, 80)])
+def test_all_reduce_rejects_numel_above_max_numel_within_aligned_payload(
+    world_size: int, dtype: torch.dtype, max_numel: int, bad_numel: int
+) -> None:
+    """align128 padding in max_payload_bytes must not admit numel > max_numel.
+
+    rank_stride_packs in all_reduce() is derived from max_numel, not from the
+    128-byte-aligned max_payload_bytes. When max_numel * elem_size is not
+    128-byte aligned, a payload with max_numel < numel <= max_payload_bytes // elem_size
+    fits inside the padded byte count and must still be rejected before launch.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU to load the module")
+    elem_size = torch.empty((), dtype=dtype).element_size()
+    assert bad_numel > max_numel
+    assert bad_numel * elem_size <= _align128(max_numel * elem_size)
+
+    module = get_pcie_ipc_comm_module()
+    max_blocks = 1
+    ws_bytes = module.workspace_size(world_size, max_numel, elem_size, max_blocks)
+    slab = torch.empty(ws_bytes, dtype=torch.uint8, device="cuda")
+    handle = module.init(
+        [slab.data_ptr()] * world_size, 0, max_numel, elem_size, max_blocks
+    )
+    try:
+        inp = torch.empty(bad_numel, dtype=dtype, device="cuda")
+        out = torch.empty(bad_numel, dtype=dtype, device="cuda")
+        variant = int(IpcVariant.STAGED if world_size == 2 else IpcVariant.STAGED_RING)
+        # Pass blocks=0 (validated after the capacity check) so a capacity-check
+        # regression fails immediately instead of launching and spinning on
+        # aliased peer pointers.
+        with pytest.raises(
+            RuntimeError, match="payload exceeds the workspace capacity"
+        ):
+            module.all_reduce(handle, inp, out, 0, 32, variant, False)
+    finally:
+        module.dispose(handle)
+
+
+@pytest.mark.parametrize("world_size", [2, 4, 8])
+def test_workspace_layout_rejects_overflow_and_pack_index_limits(
+    world_size: int,
+) -> None:
+    """Layout sizing and init must reject size_t, int64, pack, and signal overflows."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU to load the module")
+    module = get_pcie_ipc_comm_module()
+    elem_size = 2
+    pack_elems = 16 // elem_size
+    max_int_packs = ((1 << 31) - 1) // (2 * world_size)
+
+    # Boundary pack count still fits in int32 across both epochs and in size_t/int64.
+    assert (
+        module.workspace_size(world_size, max_int_packs * pack_elems, elem_size, 1) > 0
+    )
+
+    tiny = torch.empty(16, dtype=torch.uint8, device="cuda")
+    ptrs = [tiny.data_ptr()] * world_size
+
+    # Signal-slot int32 limit: (2 + 8 * world_size) * max_blocks + 4 <= INT_MAX.
+    max_int_blocks = ((1 << 31) - 1 - 4) // (2 + 8 * world_size)
+    assert module.workspace_size(world_size, 8, elem_size, max_int_blocks) > 0
+
+    # Overflow cases: 32-bit epoch/rank pack index limit, align128 size_t wrap,
+    # 32-bit signal/scratch_state_offset limit, and max_blocks > INT_MAX truncation.
+    bad_configs = [
+        ((max_int_packs + 1) * pack_elems, 1),
+        ((1 << 63) - pack_elems, 1),
+        (8, max_int_blocks + 1),
+        (8, (1 << 32) + 1),
+    ]
+    if world_size == 8:
+        bad_configs.append((8, 1 << 25))
+    for bad_max_numel, bad_max_blocks in bad_configs:
+        with pytest.raises(RuntimeError):
+            module.workspace_size(world_size, bad_max_numel, elem_size, bad_max_blocks)
+        with pytest.raises(RuntimeError):
+            module.init(ptrs, 0, bad_max_numel, elem_size, bad_max_blocks)
