@@ -3475,6 +3475,13 @@ def get_gemm_sm120_module_cutlass_fp8():
 
     def cutlass_fp8_gemm_runner():
         class CutlassFp8GemmRunner(TunableRunner):
+            def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+                # inputs: a, b, scale_a, scale_b, out, workspace
+                # Include "sm12x" so SM12x and SM10x CutlassFp8GemmRunner (same
+                # op_name, class name, and empty __dict__) cannot share entries
+                # in a shared managed store, mixed-GPU process, or legacy cache.
+                return ("sm12x", inputs[4].dtype)
+
             def _decode_kernel(self, inputs: List[torch.Tensor]):
                 a, b, _, _, out, _ = inputs
                 if a.ndim != 3 or b.ndim != 3:
@@ -4813,6 +4820,11 @@ def _cute_dsl_fp8_gemm_runner():
     from .kernels.bmm_fp8_wrapper import SM107_AUTOTUNE_CONFIGS as AUTOTUNE_CONFIGS
 
     class CuteDslFp8GemmRunner(TunableRunner):
+        def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+            # inputs: a, b, scale_a, scale_b, out, workspace
+            # a and b share ab_dtype (enforced by _cute_dsl_bmm_fp8_requirement).
+            return (inputs[0].dtype, inputs[4].dtype)
+
         def get_valid_tactics(
             self,
             inputs: List[torch.Tensor],
@@ -5202,6 +5214,13 @@ def get_tgv_gemm_sm10x_module(
 
     def tgv_gemm_runner():
         class TGVGemmRunner(TunableRunner):
+            def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+                # inputs: a, b, bias, pdl, out, ...
+                # op_name already carries dtype (bf16_tgv_gemm / fp16_tgv_gemm),
+                # and input_shapes[2] distinguishes bias tensors from None.
+                _, _, _, pdl, _, *_ = inputs
+                return (bool(pdl),)
+
             def get_valid_tactics(
                 self,
                 inputs: List[torch.Tensor],
